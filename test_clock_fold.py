@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 
-from clock_fold import Row, solve
+from clock_fold import Row, elapsed_options, solve
 
 
 ROOT = Path(__file__).resolve().parent
@@ -30,11 +30,13 @@ class CliTests(unittest.TestCase):
             writer.writerow(("stream", "wall"))
             writer.writerows(rows)
 
-    def run_cli(self, code, *, ordered=False, zone="America/Chicago"):
+    def run_cli(self, code, *, ordered=False, zone="America/Chicago", elapsed=()):
         args = [sys.executable, ROOT / "clock_fold.py", self.input,
                 "--timezone", zone, "--html", self.html, "--resolved-csv", self.output]
         if ordered:
             args.append("--trust-input-order")
+        if elapsed:
+            args += ["--elapsed", *map(str, elapsed)]
         run = subprocess.run(args, text=True, capture_output=True, timeout=10)
         self.assertEqual(code, run.returncode, run.stdout + run.stderr)
         return run.stdout + run.stderr
@@ -58,6 +60,42 @@ class CliTests(unittest.TestCase):
             ("3", "2026-11-01T07:05:00Z", "order-resolved"),
             ("4", "2026-11-01T08:10:00Z", "unique"),
         ])
+
+    def test_elapsed_reports_joint_options_without_exporting_ambiguous_rows(self):
+        self.write(("a<&", "2026-11-01 01:10:00"), ("different", "2026-11-01 00:00:00"),
+                   ("a<&", "2026-11-01 01:20:00"))
+        original = self.input.read_bytes()
+        self.run_cli(1, ordered=True, elapsed=(1, 3))
+        report = self.html.read_text()
+        self.assertIn("a&lt;&amp;</strong>: <strong>600 s, 4,200 s</strong>", report)
+        self.assertNotIn("-3,000 s", report)
+        self.assertEqual(["2"], [r["row"] for r in self.output_rows()])
+        self.assertEqual(original, self.input.read_bytes())
+
+    def test_elapsed_can_be_unique_across_a_backward_wall_clock_jump(self):
+        self.write(("a", "2026-11-01 01:55:00"), ("a", "2026-11-01 01:05:00"))
+        self.run_cli(0, ordered=True, elapsed=(1, 2))
+        self.assertIn("<strong>600 s</strong>", self.html.read_text())
+
+    def test_elapsed_never_invents_a_duration_for_an_unsolved_stream(self):
+        for wall, reason in (("2026-11-01 00:10:00", "contradiction:"),
+                             ("2026-11-01 25:30:00", "incomplete:")):
+            with self.subTest(wall=wall):
+                self.write(("a", "2026-11-01 01:55:00"), ("a", wall),
+                           ("a", "2026-11-01 02:10:00"))
+                self.run_cli(1, ordered=True, elapsed=(1, 3))
+                self.assertIn("Unavailable: " + reason, self.html.read_text())
+                self.html.unlink()
+                self.output.unlink()
+
+    def test_elapsed_rejects_bad_scope_before_writing(self):
+        self.write(("a", "2026-11-01 01:10:00"), ("b", "2026-11-01 01:20:00"))
+        self.assertIn("requires --trust-input-order", self.run_cli(2, elapsed=(1, 2)))
+        self.assertIn("same stream", self.run_cli(2, ordered=True, elapsed=(1, 2)))
+        for bad in ((2, 1), (1, 1), (0, 1), (1, 3)):
+            self.assertIn("in-range data row numbers", self.run_cli(2, ordered=True, elapsed=bad))
+        self.assertFalse(self.html.exists())
+        self.assertFalse(self.output.exists())
 
     def test_order_is_optional(self):
         self.write(("a", "2026-11-01 01:55:00"), ("a", "2026-11-01 01:05:00"))
@@ -142,6 +180,13 @@ class SolverTests(unittest.TestCase):
             expected = [set(p[i] for p in paths) for i in range(len(rows))]
             self.assertEqual([set(row.viable) for row in rows], expected)
             self.assertEqual(state.startswith("contradiction:"), not paths)
+            if paths:
+                for start in range(len(rows)):
+                    for end in range(start + 1, len(rows)):
+                        differences = {int((p[end] - p[start]).total_seconds()) for p in paths}
+                        self.assertEqual(elapsed_options(rows[start:end + 1]),
+                                         tuple(sorted(differences)))
+
 
 
 if __name__ == "__main__":

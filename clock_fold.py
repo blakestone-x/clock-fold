@@ -126,7 +126,42 @@ def exportable(row, states):
     return row.resolved is not None and not states[row.stream].startswith("contradiction:")
 
 
-def report_html(rows, states, zone, digest, trust_order):
+def elapsed_options(section):
+    """Keep endpoint pairs that can occur together on one full ordered path."""
+    seconds = set()
+    for start in section[0].viable:
+        reachable = (start,)
+        for row in section[1:]:
+            reachable = tuple(t for t in row.viable if any(p <= t for p in reachable))
+        for end in reachable:
+            delta = end - start
+            seconds.add(delta.days * 86400 + delta.seconds)
+    return tuple(sorted(seconds))
+
+
+def elapsed_html(rows, states, pair):
+    if pair is None:
+        return ""
+    first, last = pair
+    if not 1 <= first < last <= len(rows):
+        raise ValueError("--elapsed requires two increasing in-range data row numbers")
+    stream = rows[first - 1].stream
+    if rows[last - 1].stream != stream:
+        raise ValueError("--elapsed requires rows from the same stream")
+    if states[stream] == "input order used":
+        section = [row for row in rows[first - 1:last] if row.stream == stream]
+        values = elapsed_options(section)
+        detail = ", ".join(f"{value:,} s" for value in values)
+    else:
+        detail = "Unavailable: " + states[stream]
+    return (f'<section aria-labelledby="elapsed-title"><h2 id="elapsed-title">Elapsed time</h2>'
+            f"<p>Data rows {first} to {last} in <strong>{escape(stream)}</strong>: "
+            f"<strong>{detail}</strong></p>"
+            "<p>Listed values are the possible durations under the trusted per-stream input "
+            "order, not an inferred clock setting or a choice of fold.</p></section>")
+
+
+def report_html(rows, states, zone, digest, trust_order, *, elapsed=""):
     counts = Counter(row.status for row in rows)
     badges = "".join(f"<li><b>{n}</b> {label}</li>" for label, n in sorted(counts.items()))
     state_items = "".join(f"<li><b>{escape(stream)}</b>: {message}</li>" for stream, message in states.items())
@@ -166,6 +201,7 @@ footer{{margin-top:1.7rem;font-size:.87rem}}
 <p><strong>Time zone:</strong> <code>{escape(zone)}</code> · <strong>Rows:</strong> {len(rows)}<br><strong>Input order:</strong> {ordering}</p>
 <ul class="badges" aria-label="Row status counts">{badges}</ul>
 <details open><summary>Stream checks</summary><ul>{state_items}</ul></details>
+{elapsed}
 <div class="wrap" tabindex="0" role="region" aria-label="Timestamp review data"><table>
 <caption>Candidate UTC instants. A struck-through candidate cannot occur in any valid ordered sequence.</caption>
 <thead><tr><th scope="col">Row</th><th scope="col">Stream</th><th scope="col">Wall time</th><th scope="col">Basis</th><th scope="col">UTC candidates</th><th scope="col">Resolved UTC</th></tr></thead>
@@ -199,7 +235,11 @@ def main():
     parser.add_argument("--resolved-csv", type=Path, help="optional new file of resolved rows")
     parser.add_argument("--trust-input-order", action="store_true",
                         help="assume per-stream acquisition order is nondecreasing in UTC")
+    parser.add_argument("--elapsed", nargs=2, type=int, metavar=("START_ROW", "END_ROW"),
+                        help="report possible elapsed seconds between two ordered data rows")
     args = parser.parse_args()
+    if args.elapsed is not None and not args.trust_input_order:
+        parser.error("--elapsed requires --trust-input-order")
     try:
         try:
             zone = ZoneInfo(args.timezone)
@@ -209,12 +249,14 @@ def main():
             ) from exc
         rows, digest = read_input(args.input, zone)
         states = solve(rows, args.trust_input_order)
+        elapsed = elapsed_html(rows, states, args.elapsed)
         outputs = [args.html] + ([args.resolved_csv] if args.resolved_csv is not None else [])
         if len({p.resolve() for p in outputs}) != len(outputs):
             raise ValueError("choose distinct outputs")
         if any(p.exists() or p.is_symlink() for p in outputs):
             raise ValueError("an output already exists; choose a new filename")
-        write_new(args.html, report_html(rows, states, zone.key, digest, args.trust_input_order))
+        write_new(args.html, report_html(rows, states, zone.key, digest, args.trust_input_order,
+                                         elapsed=elapsed))
         if args.resolved_csv is not None:
             write_new(args.resolved_csv, report_csv(rows, states))
     except (OSError, UnicodeError, ValueError, csv.Error, RuntimeError) as exc:

@@ -23,6 +23,19 @@ The March 02:15 is in a skipped interval and has no UTC candidate. Run with
 different output filenames and omit `--trust-input-order` to see what is
 known without any assumption about order.
 
+## Compare elapsed time across a clock change
+
+Add `--elapsed START_ROW END_ROW` alongside `--trust-input-order`. The two
+row numbers are 1-based data rows, not physical line numbers, in increasing
+order and from the same stream. This adds a section to the HTML report;
+it does not choose either fold or change the resolved CSV or exit status.
+
+For example, two Chicago wall times of 01:10 and 01:20 on the fall-back
+date can be 600 or 4,200 seconds apart in trusted order. The report checks
+whether each pair of instants can occur together in a consistent sequence;
+it does not subtract all endpoint candidates independently. A contradictory
+or incomplete stream reports the duration as unavailable.
+
 ## Use your own file
 
 - UTF-8 CSV (optional BOM) with exactly two column names: `stream` and `wall`.
