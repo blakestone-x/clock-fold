@@ -23,6 +23,24 @@ The March 02:15 is in a skipped interval and has no UTC candidate. Run with
 different output filenames and omit `--trust-input-order` to see what is
 known without any assumption about order.
 
+## See why a candidate was ruled out
+
+```sh
+python3 clock_fold.py examples/chicago.csv --timezone America/Chicago \
+  --trust-input-order --explain-order --html order-evidence.html
+```
+
+In the report, open **Why one candidate was ruled out** next to a crossed-out
+candidate. For data row 1, the later candidate (07:55Z) is after the latest
+possible time for the next row in the same stream (row 3 at 07:05Z). The
+interleaved row 2 is a different stream and supplies no evidence.
+
+The cited time is a bound for the adjacent same-stream row. It can depend
+on constraints from farther away in the preceding or following sequence,
+so don't read it as an observation of the neighbor's clock. Explanations
+appear only where trusted input order leaves one UTC candidate. This does
+not change the CSV, the statuses, or the exit code.
+
 ## Compare elapsed time across a clock change
 
 Add `--elapsed START_ROW END_ROW` alongside `--trust-input-order`. The two

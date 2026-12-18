@@ -30,11 +30,13 @@ class CliTests(unittest.TestCase):
             writer.writerow(("stream", "wall"))
             writer.writerows(rows)
 
-    def run_cli(self, code, *, ordered=False, zone="America/Chicago", elapsed=()):
+    def run_cli(self, code, *, ordered=False, zone="America/Chicago", elapsed=(), explain=False):
         args = [sys.executable, ROOT / "clock_fold.py", self.input,
                 "--timezone", zone, "--html", self.html, "--resolved-csv", self.output]
         if ordered:
             args.append("--trust-input-order")
+        if explain:
+            args.append("--explain-order")
         if elapsed:
             args += ["--elapsed", *map(str, elapsed)]
         run = subprocess.run(args, text=True, capture_output=True, timeout=10)
@@ -60,6 +62,44 @@ class CliTests(unittest.TestCase):
             ("3", "2026-11-01T07:05:00Z", "order-resolved"),
             ("4", "2026-11-01T08:10:00Z", "unique"),
         ])
+
+    def test_order_explanation_cites_adjacent_rows_from_same_stream(self):
+        self.input.write_bytes((ROOT / "examples" / "chicago.csv").read_bytes())
+        usual = self.run_cli(1, ordered=True, elapsed=(1, 3))
+        original_csv = self.output.read_bytes()
+        self.assertNotIn('class="order-evidence"', self.html.read_text())
+        self.html.unlink()
+        self.output.unlink()
+        self.assertEqual(usual, self.run_cli(1, ordered=True, elapsed=(1, 3), explain=True))
+        report = self.html.read_text()
+        self.assertEqual(original_csv, self.output.read_bytes())
+        self.assertEqual(report.count('class="order-evidence"'), 2)
+        self.assertIn("<code>2026-11-01T07:55:00Z</code> is later than "
+                      "the latest possible time for next row 3 (<code>2026-11-01T07:05:00Z</code>)", report)
+        self.assertIn("<code>2026-11-01T06:05:00Z</code> is earlier than "
+                      "the earliest possible time for previous row 1 (<code>2026-11-01T06:55:00Z</code>)", report)
+        self.assertIn("<strong>600 s</strong>", report)
+
+    def test_previous_bound_can_depend_on_farther_rows(self):
+        self.write(*[("a", "2026-11-01 01:" + m + ":00") for m in ("55", "05", "10", "20")])
+        self.run_cli(0, ordered=True, explain=True)
+        self.assertIn("<code>2026-11-01T06:20:00Z</code> is earlier than "
+                      "the earliest possible time for previous row 3 (<code>2026-11-01T07:10:00Z</code>)",
+                      self.html.read_text())
+
+    def test_order_explanation_never_certifies_an_unsolved_stream(self):
+        self.write(("incomplete", "2026-11-01 01:55:00"), ("incomplete", "2026-11-01 01:05:00"),
+                   ("incomplete", "2026-03-08 02:15:00"),
+                   ("contradiction", "2026-11-01 02:10:00"), ("contradiction", "2026-11-01 01:05:00"),
+                   ("ambiguous", "2026-11-01 01:20:00"))
+        self.assertIn("--explain-order requires --trust-input-order", self.run_cli(2, explain=True))
+        self.assertFalse(self.html.exists())
+        self.assertFalse(self.output.exists())
+        self.run_cli(1, ordered=True, explain=True)
+        report = self.html.read_text()
+        self.assertNotIn('class="order-evidence"', report)
+        self.assertNotIn('<tr data-status="order-resolved">', report)
+        self.assertEqual([], self.output_rows())
 
     def test_elapsed_reports_joint_options_without_exporting_ambiguous_rows(self):
         self.write(("a<&", "2026-11-01 01:10:00"), ("different", "2026-11-01 00:00:00"),
@@ -175,11 +215,30 @@ class SolverTests(unittest.TestCase):
         for choices in product(available, repeat=4):
             rows = [Row(i, "a", "", ts, "ambiguous" if len(ts) == 2 else "unique")
                     for i, ts in enumerate(choices)]
-            state = solve(rows, True)["a"]
+            exclusions = {}
+            state = solve(rows, True, exclusions=exclusions)["a"]
             paths = [p for p in product(*choices) if all(a <= b for a, b in zip(p, p[1:]))]
             expected = [set(p[i] for p in paths) for i in range(len(rows))]
             self.assertEqual([set(row.viable) for row in rows], expected)
             self.assertEqual(state.startswith("contradiction:"), not paths)
+            forced = {i for i, ts in enumerate(choices) if len(ts) == 2 and len(expected[i]) == 1}
+            self.assertEqual(set(exclusions), forced)
+            for i, witness in exclusions.items():
+                self.assertEqual({witness.rejected}, set(choices[i]) - expected[i])
+                if witness.previous:
+                    self.assertGreater(i, 0)
+                    self.assertEqual(witness.neighbor, i - 1)
+                    self.assertLess(witness.rejected, witness.bound)
+                    prefixes = [p for p in product(*choices[:i])
+                                if all(a <= b for a, b in zip(p, p[1:]))]
+                    self.assertEqual(witness.bound, min(p[-1] for p in prefixes))
+                else:
+                    self.assertLess(i, len(choices) - 1)
+                    self.assertEqual(witness.neighbor, i + 1)
+                    self.assertGreater(witness.rejected, witness.bound)
+                    suffixes = [p for p in product(*choices[i + 1:])
+                                if all(a <= b for a, b in zip(p, p[1:]))]
+                    self.assertEqual(witness.bound, max(p[0] for p in suffixes))
             if paths:
                 for start in range(len(rows)):
                     for end in range(start + 1, len(rows)):

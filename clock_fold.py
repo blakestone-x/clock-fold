@@ -30,6 +30,14 @@ class Row:
     resolved: datetime | None = None
 
 
+@dataclass(frozen=True)
+class OrderExclusion:
+    rejected: datetime
+    neighbor: int
+    bound: datetime
+    previous: bool
+
+
 def read_input(path, zone):
     if not path.is_file():
         raise ValueError("input must be a regular file")
@@ -92,7 +100,7 @@ def reverse_reachability(rows):
     return reversed(possible)
 
 
-def solve(rows, trust_order):
+def solve(rows, trust_order, *, exclusions=None):
     groups = defaultdict(list)
     for row in rows:
         groups[row.stream].append(row)
@@ -110,11 +118,23 @@ def solve(rows, trust_order):
                     row.viable = ()
                 continue
             states[stream] = "input order used"
-            for row, prefix, suffix in zip(group, prefixes, reverse_reachability(group)):
+            suffixes = tuple(reverse_reachability(group))
+            for i, (row, prefix, suffix) in enumerate(zip(group, prefixes, suffixes)):
                 row.viable = tuple(sorted(prefix & suffix))
                 if row.status == "ambiguous" and len(row.viable) == 1:
                     row.resolved = row.viable[0]
                     row.status = "order-resolved"
+                    if exclusions is not None:
+                        rejected, = set(row.choices) - {row.resolved}
+                        # In a complete stream with a valid path, an excluded
+                        # fold violates either the prefix minimum or the suffix
+                        # maximum; together they are sufficient for viability.
+                        if rejected not in prefix:
+                            exclusions[row.index] = OrderExclusion(
+                                rejected, group[i - 1].index, min(prefixes[i - 1]), True)
+                        else:
+                            exclusions[row.index] = OrderExclusion(
+                                rejected, group[i + 1].index, max(suffixes[i + 1]), False)
     return states
 
 
@@ -161,19 +181,38 @@ def elapsed_html(rows, states, pair):
             "order, not an inferred clock setting or a choice of fold.</p></section>")
 
 
-def report_html(rows, states, zone, digest, trust_order, *, elapsed=""):
+def order_explanation(exclusion):
+    direction, bound, neighbor = (("earlier", "earliest", "previous") if exclusion.previous
+                                  else ("later", "latest", "next"))
+    return ('<details class="order-evidence" style="white-space:normal;min-width:13rem;max-width:24rem">'
+            '<summary>Why one candidate was ruled out</summary>'
+            f"<p><code>{utc_text(exclusion.rejected)}</code> is {direction} than "
+            f"the {bound} possible time for {neighbor} row {exclusion.neighbor} "
+            f"(<code>{utc_text(exclusion.bound)}</code>) in this stream.</p></details>")
+
+
+def report_html(rows, states, zone, digest, trust_order, *, elapsed="", exclusions=None):
     counts = Counter(row.status for row in rows)
     badges = "".join(f"<li><b>{n}</b> {label}</li>" for label, n in sorted(counts.items()))
     state_items = "".join(f"<li><b>{escape(stream)}</b>: {message}</li>" for stream, message in states.items())
+    order_note = ""
+    if exclusions:
+        order_note = ("<p><strong>Order evidence:</strong> See the explanation under each ruled-out fold. "
+                      "Each bound uses the preceding or following rows in the same stream, "
+                      "not just the neighboring wall time.</p>")
+    elif exclusions is not None:
+        order_note = "<p><strong>Order evidence:</strong> No fold was uniquely resolved by order.</p>"
+    evidence_by_row = exclusions or {}
     lines = []
     for row in rows:
         choices = "<br>".join(
             f"<s>{utc_text(option)}</s>" if states[row.stream] == "input order used" and option not in row.viable
             else utc_text(option) for option in row.choices) or "—"
         resolved = utc_text(row.resolved) if exportable(row, states) else "—"
+        evidence = order_explanation(evidence_by_row[row.index]) if row.index in evidence_by_row else ""
         lines.append(f'<tr data-status="{row.status}"><td>{row.index}</td>'
                      f'<td>{escape(row.stream)}</td><td><code>{escape(row.wall) or "—"}</code></td>'
-                     f'<td><span class="status">{row.status}</span></td><td><code>{choices}</code></td>'
+                     f'<td><span class="status">{row.status}</span></td><td><code>{choices}</code>{evidence}</td>'
                      f'<td><code>{resolved}</code></td></tr>')
     ordering = ("Used exactly as supplied within each stream. Equal UTC instants are allowed."
                 if trust_order else "Not assumed. Repeated wall times stay ambiguous.")
@@ -201,7 +240,7 @@ footer{{margin-top:1.7rem;font-size:.87rem}}
 <p><strong>Time zone:</strong> <code>{escape(zone)}</code> · <strong>Rows:</strong> {len(rows)}<br><strong>Input order:</strong> {ordering}</p>
 <ul class="badges" aria-label="Row status counts">{badges}</ul>
 <details open><summary>Stream checks</summary><ul>{state_items}</ul></details>
-{elapsed}
+{elapsed}{order_note}
 <div class="wrap" tabindex="0" role="region" aria-label="Timestamp review data"><table>
 <caption>Candidate UTC instants. A struck-through candidate cannot occur in any valid ordered sequence.</caption>
 <thead><tr><th scope="col">Row</th><th scope="col">Stream</th><th scope="col">Wall time</th><th scope="col">Basis</th><th scope="col">UTC candidates</th><th scope="col">Resolved UTC</th></tr></thead>
@@ -237,9 +276,13 @@ def main():
                         help="assume per-stream acquisition order is nondecreasing in UTC")
     parser.add_argument("--elapsed", nargs=2, type=int, metavar=("START_ROW", "END_ROW"),
                         help="report possible elapsed seconds between two ordered data rows")
+    parser.add_argument("--explain-order", action="store_true",
+                        help="show why an order-resolved row's other fold was ruled out")
     args = parser.parse_args()
     if args.elapsed is not None and not args.trust_input_order:
         parser.error("--elapsed requires --trust-input-order")
+    if args.explain_order and not args.trust_input_order:
+        parser.error("--explain-order requires --trust-input-order")
     try:
         try:
             zone = ZoneInfo(args.timezone)
@@ -248,7 +291,8 @@ def main():
                 "unavailable IANA time zone; check the name and install system IANA tzdata"
             ) from exc
         rows, digest = read_input(args.input, zone)
-        states = solve(rows, args.trust_input_order)
+        exclusions = {} if args.explain_order else None
+        states = solve(rows, args.trust_input_order, exclusions=exclusions)
         elapsed = elapsed_html(rows, states, args.elapsed)
         outputs = [args.html] + ([args.resolved_csv] if args.resolved_csv is not None else [])
         if len({p.resolve() for p in outputs}) != len(outputs):
@@ -256,7 +300,7 @@ def main():
         if any(p.exists() or p.is_symlink() for p in outputs):
             raise ValueError("an output already exists; choose a new filename")
         write_new(args.html, report_html(rows, states, zone.key, digest, args.trust_input_order,
-                                         elapsed=elapsed))
+                                         elapsed=elapsed, exclusions=exclusions))
         if args.resolved_csv is not None:
             write_new(args.resolved_csv, report_csv(rows, states))
     except (OSError, UnicodeError, ValueError, csv.Error, RuntimeError) as exc:
